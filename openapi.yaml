@@ -1,0 +1,696 @@
+openapi: 3.1.0
+info:
+  title: Wisconsin Psychiatric Bed & Acuity Registry API
+  description: |
+    Statewide registry API for matching Chapter 51 emergency detention patients to
+    appropriate psychiatric beds, and for capturing structured referral and refusal data.
+
+    **Audiences:**
+    - **EHR integrators** (PointClickCare, MatrixCare, Epic, Cerner): push bed inventory updates
+    - **County crisis clinicians**: query for matching available beds
+    - **Crisis software vendors**: log referral attempts and outcomes
+    - **DHS / researchers**: read aggregated analytics
+
+    **Authentication:** OAuth 2.0 client credentials (machine-to-machine) for EHR/system
+    integrators; OAuth 2.0 authorization code for human users. All requests require a
+    bearer token. Token scopes determine which endpoints are accessible.
+
+    **Data residency:** Hosted within Wisconsin DHS infrastructure or HIPAA-compliant
+    cloud (AWS GovCloud or equivalent). No PHI transits the registry — patient
+    identifiers are one-way hashes computed county-side.
+
+    **Versioning:** Path-based (`/v1/...`). Breaking changes increment the major version.
+
+  version: 0.1.0
+  contact:
+    name: North Bridge Solutions
+    url: https://northbridgesolutions.example
+  license:
+    name: Prototype — terms TBD by DHS governance committee
+
+servers:
+  - url: https://registry.wisconsin.example/v1
+    description: Production (placeholder)
+  - url: https://registry-sandbox.wisconsin.example/v1
+    description: Sandbox for EHR integration testing
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Search
+    description: Find available beds matching a patient's clinical and legal profile
+  - name: Inventory
+    description: Push and read bed inventory updates (EHR-facing)
+  - name: Referrals
+    description: Log referral attempts and outcomes
+  - name: Analytics
+    description: Aggregated, de-identified analytics for DHS, counties, and researchers
+  - name: Reference
+    description: Static reference data (facilities, bed types, vocabularies)
+
+paths:
+
+  # -------------------------------------------------------------------
+  # SEARCH — the clinician's primary endpoint
+  # -------------------------------------------------------------------
+  /beds/search:
+    post:
+      tags: [Search]
+      summary: Find beds matching a patient's profile
+      description: |
+        Returns ranked list of bed types with current availability that match the
+        patient's legal status, age, acuity, clinical attributes, and transport radius.
+        Mismatched bed types may optionally be returned for transparency (helpful for
+        clinicians needing to understand *why* options are excluded).
+      security:
+        - bearerAuth: [search:beds]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BedSearchRequest'
+            example:
+              originating_county: Iowa
+              originating_lat: 42.961
+              originating_lon: -90.130
+              max_transport_miles: 150
+              patient:
+                age: 34
+                legal_status_id: ED_5115
+                acuity: 4
+                aggression_risk: 3
+                elopement_risk: 2
+                has_medical_complex: false
+                has_substance_cooccur: false
+                uninsured: false
+              include_mismatched: true
+      responses:
+        '200':
+          description: Matching beds returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BedSearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # -------------------------------------------------------------------
+  # INVENTORY — EHR-facing
+  # -------------------------------------------------------------------
+  /facilities/{facility_id}/inventory:
+    get:
+      tags: [Inventory]
+      summary: Get current bed inventory for a facility
+      security:
+        - bearerAuth: [read:inventory]
+      parameters:
+        - $ref: '#/components/parameters/FacilityId'
+      responses:
+        '200':
+          description: Current inventory for all bed types at the facility
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BedInventoryItem'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /facilities/{facility_id}/bed-types/{bed_type_id}/inventory:
+    put:
+      tags: [Inventory]
+      summary: Push a bed inventory update (EHR integration endpoint)
+      description: |
+        EHRs (PointClickCare, MatrixCare, Epic, Cerner) push current census, holds,
+        and offline counts for a specific bed type. Each call appends an inventory
+        snapshot — the registry never overwrites history. Recommended update
+        frequency: at minimum 4×/day (every 6 hours); more for high-acuity facilities.
+
+        Updates older than 4 hours flag as stale in search results.
+      security:
+        - bearerAuth: [write:inventory]
+      parameters:
+        - $ref: '#/components/parameters/FacilityId'
+        - $ref: '#/components/parameters/BedTypeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InventoryUpdate'
+            example:
+              current_census: 78
+              beds_on_hold: 2
+              beds_offline: 0
+              snapshot_at: "2026-05-19T11:30:00Z"
+              reporter_source: EHR_API
+      responses:
+        '201':
+          description: Inventory snapshot recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BedInventoryItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            Census + on_hold + offline exceeds licensed_capacity. Indicates either a
+            data error or that licensed_capacity needs review.
+
+  # -------------------------------------------------------------------
+  # REFERRALS — every attempt logged
+  # -------------------------------------------------------------------
+  /referrals:
+    post:
+      tags: [Referrals]
+      summary: Log a referral attempt
+      description: |
+        Records every referral attempt — accepted, refused, pending, or withdrawn.
+        The structured refusal reason taxonomy is the analytical heart of the registry:
+        free-text refusal reasons destroy the dataset, structured codes make it
+        possible to see why patients end up where they do.
+
+        For accepted referrals, the final placement facility and transport details
+        complete the record after the patient has been moved.
+      security:
+        - bearerAuth: [write:referrals]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReferralAttempt'
+      responses:
+        '201':
+          description: Referral attempt recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReferralAttempt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /referrals/{referral_id}:
+    patch:
+      tags: [Referrals]
+      summary: Update a referral (e.g. complete a pending attempt or add transport details)
+      security:
+        - bearerAuth: [write:referrals]
+      parameters:
+        - name: referral_id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReferralUpdate'
+      responses:
+        '200':
+          description: Referral updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReferralAttempt'
+
+  # -------------------------------------------------------------------
+  # ANALYTICS — aggregated, de-identified
+  # -------------------------------------------------------------------
+  /analytics/refusal-patterns:
+    get:
+      tags: [Analytics]
+      summary: Aggregated refusal patterns by facility and reason
+      description: |
+        Aggregated counts and rates of refusal reasons by facility. Access controlled
+        by role — counties see their own data and aggregated statewide; DHS sees all;
+        facilities see their own data; researchers see de-identified aggregates only.
+      security:
+        - bearerAuth: [read:analytics]
+      parameters:
+        - name: facility_id
+          in: query
+          schema: { type: string }
+        - name: setting_type_id
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Refusal patterns
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RefusalPattern'
+
+  /analytics/county-transport-burden:
+    get:
+      tags: [Analytics]
+      summary: Transport distances and law-enforcement involvement by county
+      security:
+        - bearerAuth: [read:analytics]
+      parameters:
+        - name: county
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Transport burden by county
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CountyTransportBurden'
+
+  /analytics/placement-friction:
+    get:
+      tags: [Analytics]
+      summary: Refusals encountered per patient before placement
+      security:
+        - bearerAuth: [read:analytics]
+      responses:
+        '200':
+          description: Distribution of refusals before successful placement
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    refusals_before_placement: { type: integer }
+                    n_patients: { type: integer }
+
+  # -------------------------------------------------------------------
+  # REFERENCE DATA
+  # -------------------------------------------------------------------
+  /facilities:
+    get:
+      tags: [Reference]
+      summary: List facilities
+      security:
+        - bearerAuth: [read:reference]
+      parameters:
+        - name: setting_type_id
+          in: query
+          schema: { type: string }
+        - name: county
+          in: query
+          schema: { type: string }
+        - name: dhs_service_district
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Facilities
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Facility'
+
+  /facilities/{facility_id}/bed-types:
+    get:
+      tags: [Reference]
+      summary: List bed types at a facility, with criteria
+      security:
+        - bearerAuth: [read:reference]
+      parameters:
+        - $ref: '#/components/parameters/FacilityId'
+      responses:
+        '200':
+          description: Bed types
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BedType'
+
+  /reference/refusal-reasons:
+    get:
+      tags: [Reference]
+      summary: Controlled vocabulary of structured refusal reasons
+      security:
+        - bearerAuth: [read:reference]
+      responses:
+        '200':
+          description: Refusal reason vocabulary
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RefusalReason'
+
+  /reference/legal-statuses:
+    get:
+      tags: [Reference]
+      summary: Wisconsin Chapter 51 / 55 / forensic legal status codes
+      security:
+        - bearerAuth: [read:reference]
+      responses:
+        '200':
+          description: Legal status vocabulary
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LegalStatus'
+
+# =====================================================================
+# COMPONENTS
+# =====================================================================
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OAuth 2.0 access token. Required scopes vary by endpoint.
+
+  parameters:
+    FacilityId:
+      name: facility_id
+      in: path
+      required: true
+      schema: { type: string }
+      example: WMHI
+    BedTypeId:
+      name: bed_type_id
+      in: path
+      required: true
+      schema: { type: string }
+      example: WMHI_ADULT_CIVIL
+
+  responses:
+    BadRequest:
+      description: Invalid input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid token, or insufficient scope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+
+    Error:
+      type: object
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: { type: object }
+
+    # --- Patient (no PHI, hashed reference only) ---
+    PatientProfile:
+      type: object
+      required: [age, legal_status_id, acuity]
+      description: |
+        Clinical and legal attributes used for bed matching. **Contains no PHI.**
+        Patient identity is referenced via a one-way hash (`patient_ref_hash`)
+        computed county-side so longitudinal patterns can be analyzed without
+        exposing identifiable information to the registry.
+      properties:
+        patient_ref_hash:
+          type: string
+          description: County-side one-way hash. NOT a name, MRN, or SSN.
+        age: { type: integer, minimum: 0, maximum: 120 }
+        legal_status_id:
+          type: string
+          example: ED_5115
+        acuity:
+          type: integer
+          minimum: 1
+          maximum: 5
+        aggression_risk:
+          type: integer
+          minimum: 1
+          maximum: 5
+        elopement_risk:
+          type: integer
+          minimum: 1
+          maximum: 5
+        has_medical_complex: { type: boolean }
+        has_substance_cooccur: { type: boolean }
+        has_developmental_dx: { type: boolean }
+        uninsured: { type: boolean }
+
+    # --- Search ---
+    BedSearchRequest:
+      type: object
+      required: [originating_county, patient]
+      properties:
+        originating_county: { type: string }
+        originating_lat: { type: number, format: double }
+        originating_lon: { type: number, format: double }
+        max_transport_miles:
+          type: number
+          format: double
+          default: 200
+        patient:
+          $ref: '#/components/schemas/PatientProfile'
+        include_mismatched:
+          type: boolean
+          default: false
+          description: If true, returns near-matches with structured mismatch reasons
+
+    BedSearchResponse:
+      type: object
+      properties:
+        query_id:
+          type: string
+          format: uuid
+          description: Echoed in any subsequent referral_attempt for traceability
+        matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/BedSearchResult'
+        mismatched:
+          type: array
+          items:
+            $ref: '#/components/schemas/BedSearchResult'
+
+    BedSearchResult:
+      type: object
+      properties:
+        facility_id: { type: string }
+        facility_name: { type: string }
+        bed_type_id: { type: string }
+        bed_type_name: { type: string }
+        setting_type_id: { type: string }
+        city: { type: string }
+        county: { type: string }
+        beds_available: { type: integer }
+        licensed_capacity: { type: integer }
+        miles: { type: number, format: double }
+        referral_phone: { type: string }
+        is_stale: { type: boolean }
+        hours_since_update: { type: number, format: double }
+        mismatch_reasons:
+          type: array
+          items: { type: string }
+          description: Populated for results in `mismatched` only
+
+    # --- Inventory ---
+    InventoryUpdate:
+      type: object
+      required: [current_census, snapshot_at, reporter_source]
+      properties:
+        current_census: { type: integer, minimum: 0 }
+        beds_on_hold: { type: integer, minimum: 0, default: 0 }
+        beds_offline: { type: integer, minimum: 0, default: 0 }
+        snapshot_at:
+          type: string
+          format: date-time
+          description: When this count was taken at the facility
+        reporter_source:
+          type: string
+          enum: [EHR_API, WEB_FORM, MANUAL]
+        notes: { type: string }
+
+    BedInventoryItem:
+      allOf:
+        - $ref: '#/components/schemas/InventoryUpdate'
+        - type: object
+          properties:
+            inventory_id: { type: integer, format: int64 }
+            facility_id: { type: string }
+            bed_type_id: { type: string }
+            bed_type_name: { type: string }
+            licensed_capacity: { type: integer }
+            beds_available: { type: integer }
+            reported_at: { type: string, format: date-time }
+            is_stale: { type: boolean }
+            hours_since_update: { type: number, format: double }
+
+    # --- Referrals ---
+    ReferralAttempt:
+      type: object
+      required: [originating_county, target_facility_id, outcome, patient]
+      properties:
+        referral_id: { type: integer, format: int64, readOnly: true }
+        query_id:
+          type: string
+          format: uuid
+          description: Links a referral attempt back to the originating BedSearch query
+        initiated_at: { type: string, format: date-time }
+        originating_county: { type: string }
+        originating_entity: { type: string }
+        referring_clinician_id: { type: string }
+        patient:
+          $ref: '#/components/schemas/PatientProfile'
+        target_facility_id: { type: string }
+        target_bed_type_id: { type: string }
+        outcome:
+          type: string
+          enum: [ACCEPTED, REFUSED, PENDING, WITHDRAWN]
+        refusal_reason_id:
+          type: string
+          description: Required when outcome = REFUSED. Must be from controlled vocabulary.
+        refusal_notes:
+          type: string
+          description: Only used when refusal_reason_id = OTHER
+        decision_at: { type: string, format: date-time }
+        final_facility_id: { type: string }
+        transport_miles: { type: number, format: double }
+        transport_by_law_enf: { type: boolean }
+
+    ReferralUpdate:
+      type: object
+      description: Fields that can be updated post-creation (e.g. converting PENDING → ACCEPTED).
+      properties:
+        outcome:
+          type: string
+          enum: [ACCEPTED, REFUSED, PENDING, WITHDRAWN]
+        refusal_reason_id: { type: string }
+        refusal_notes: { type: string }
+        decision_at: { type: string, format: date-time }
+        final_facility_id: { type: string }
+        transport_miles: { type: number, format: double }
+        transport_by_law_enf: { type: boolean }
+
+    # --- Analytics ---
+    RefusalPattern:
+      type: object
+      properties:
+        facility_id: { type: string }
+        facility_name: { type: string }
+        setting_type_id: { type: string }
+        refusal_category: { type: string }
+        refusal_reason: { type: string }
+        refusal_count: { type: integer }
+        refusal_rate: { type: number, format: double }
+
+    CountyTransportBurden:
+      type: object
+      properties:
+        originating_county: { type: string }
+        total_referrals: { type: integer }
+        avg_transport_miles: { type: number, format: double }
+        median_transport_miles: { type: number, format: double }
+        max_transport_miles: { type: number, format: double }
+        pct_law_enforcement_transport: { type: number, format: double }
+        pct_to_state_mhi: { type: number, format: double }
+
+    # --- Reference ---
+    Facility:
+      type: object
+      properties:
+        facility_id: { type: string }
+        facility_name: { type: string }
+        setting_type_id: { type: string }
+        operating_entity: { type: string }
+        address_line1: { type: string }
+        city: { type: string }
+        county: { type: string }
+        state: { type: string }
+        zip: { type: string }
+        latitude: { type: number, format: double }
+        longitude: { type: number, format: double }
+        main_phone: { type: string }
+        referral_phone: { type: string }
+        referral_email: { type: string }
+        dhs_service_district: { type: string }
+        is_active: { type: boolean }
+
+    BedType:
+      type: object
+      properties:
+        bed_type_id: { type: string }
+        facility_id: { type: string }
+        bed_type_name: { type: string }
+        min_age: { type: integer }
+        max_age: { type: integer }
+        min_acuity: { type: integer }
+        max_acuity: { type: integer }
+        accepts_medical_complex: { type: boolean }
+        accepts_substance_cooccur: { type: boolean }
+        accepts_aggression_high: { type: boolean }
+        accepts_elopement_high: { type: boolean }
+        accepts_developmental_dx: { type: boolean }
+        accepts_uninsured: { type: boolean }
+        accepts_medicaid: { type: boolean }
+        accepts_medicare: { type: boolean }
+        accepted_legal_statuses:
+          type: array
+          items: { type: string }
+        licensed_capacity: { type: integer }
+        is_active: { type: boolean }
+
+    RefusalReason:
+      type: object
+      properties:
+        refusal_reason_id: { type: string }
+        category:
+          type: string
+          enum: [CLINICAL, CAPACITY, ADMINISTRATIVE, OTHER]
+        description: { type: string }
+        is_clinical: { type: boolean }
+        is_capacity: { type: boolean }
+        is_administrative: { type: boolean }
+
+    LegalStatus:
+      type: object
+      properties:
+        legal_status_id: { type: string }
+        description: { type: string }
+        statute_ref: { type: string }
+        is_involuntary: { type: boolean }

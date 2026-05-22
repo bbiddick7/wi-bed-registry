@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.venv/
+venv/
+env/
+
+# DuckDB / SQLite
+*.duckdb
+*.duckdb.wal
+*.sqlite
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Build artifacts (PDFs, rendered docs from local dev — keep them in docs/ only)
+*.pdf
+!docs/*.pdf
+
+# Generated images
+*_page*.jpg
+*_page*.png
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local
+
+# Distribution
+build/
+dist/
+*.egg
