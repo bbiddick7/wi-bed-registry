@@ -2,6 +2,8 @@
 
 **North Bridge Solutions**
 
+![Clinician bed search](docs/screenshot-clinician.png)
+
 A working prototype of a statewide registry that matches Chapter 51 emergency detention patients to appropriate psychiatric beds in real time, and captures the structured refusal data Wisconsin currently has no way to see.
 
 ## What's here
